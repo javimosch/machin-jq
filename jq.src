@@ -1,0 +1,136 @@
+// machin-jq — a tiny jq-style JSON path query CLI, written in machin (MFL).
+// Reads JSON (stdin or a file) and prints the value at a jq-style path:
+//   .key   .a.b   .items[0]   .items[2].name   .   (whole document)
+//
+// Built on machin's native json_get builtin, which returns (value, err) — so a
+// missing path is distinguishable from a present-but-empty value. That builtin
+// (and the JSON path engine behind it) was driven into machin by this tool.
+
+func usage() {
+    println("machin-jq - tiny JSON path query (jq-style) over native json_get")
+    println("")
+    println("usage:")
+    println("  machin-jq <path> [file]      query <file> (or stdin) at <path>")
+    println("  cat x.json | machin-jq .a.b[0]")
+    println("  machin-jq -r <path>          raw output (unquote string scalars)")
+    println("")
+    println("path: .key  .a.b  .items[0]  .items[2].name  .  (whole document)")
+}
+
+// read_all slurps stdin (one line per input()), rejoined with newlines.
+func read_all() (s) {
+    s = ""
+    first := true
+    for {
+        line := input()
+        if len(line) == 0 { break }
+        if first == false { s = s + "\n" }
+        s = s + line
+        first = false
+    }
+}
+
+// unescape turns JSON string escapes into their characters (for -r output).
+func unescape(s) (out) {
+    out = ""
+    i := 0
+    n := len(s)
+    for i < n {
+        c := substr(s, i, i+1)
+        if c == "\\" {
+            if i + 1 < n {
+                d := substr(s, i+1, i+2)
+                if d == "n" {
+                    out = out + "\n"
+                } else if d == "t" {
+                    out = out + "\t"
+                } else if d == "r" {
+                    out = out + "\r"
+                } else {
+                    out = out + d
+                }
+                i = i + 2
+                continue
+            }
+        }
+        out = out + c
+        i = i + 1
+    }
+}
+
+// unquote strips surrounding quotes from a JSON string scalar and unescapes it.
+func unquote(s) (out) {
+    out = s
+    n := len(s)
+    if n >= 2 {
+        if substr(s, 0, 1) == "\"" {
+            if substr(s, n-1, n) == "\"" {
+                out = unescape(substr(s, 1, n-1))
+            }
+        }
+    }
+}
+
+func main() {
+    a := args()
+    n := len(a)
+    raw := false
+    path := ""
+    file := ""
+
+    i := 1
+    for i < n {
+        arg := a[i]
+        if arg == "-h" || arg == "--help" { usage() return }
+        if arg == "-r" {
+            raw = true
+            i = i + 1
+            continue
+        }
+        if has_prefix(arg, "-") {
+            println("machin-jq: unknown flag " + arg)
+            exit(2)
+        }
+        if len(path) == 0 {
+            path = arg
+            i = i + 1
+            continue
+        }
+        file = arg
+        i = i + 1
+    }
+
+    if len(path) == 0 {
+        usage()
+        return
+    }
+    // be lenient: a bare key like `foo` is treated as `.foo`
+    h := substr(path, 0, 1)
+    if h != "." {
+        if h != "[" { path = "." + path }
+    }
+
+    json := ""
+    if len(file) > 0 {
+        json = read_file(file)
+    }
+    if len(file) == 0 {
+        json = read_all()
+    }
+    if len(json) == 0 {
+        println("machin-jq: no input")
+        exit(1)
+    }
+
+    value, err := json_get(json, path)
+    if len(err) > 0 {
+        println("machin-jq: " + err + ": " + path)
+        exit(1)
+    }
+    if raw {
+        println(unquote(value))
+    }
+    if raw == false {
+        println(value)
+    }
+}
