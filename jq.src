@@ -104,6 +104,50 @@ func main() {
         usage()
         return
     }
+
+    // filter mode: '.[] | select(.key OP rhs)' — streamed over mmap bytes
+    if index(path, "select(") >= 0 {
+        inner := substr(path, index(path, "select(.") + 8, len(path))
+        close := index(inner, ")")
+        if close >= 0 { inner = substr(inner, 0, close) }
+        op := ""
+        key := ""
+        rhs := ""
+        oi := index(inner, ">=")
+        if oi >= 0 { op = ">=" }
+        if len(op) == 0 { oi = index(inner, "<="); if oi >= 0 { op = "<=" } }
+        if len(op) == 0 { oi = index(inner, "!="); if oi >= 0 { op = "!=" } }
+        if len(op) == 0 { oi = index(inner, "=="); if oi >= 0 { op = "==" } }
+        if len(op) == 0 { oi = index(inner, ">"); if oi >= 0 { op = ">" } }
+        if len(op) == 0 { oi = index(inner, "<"); if oi >= 0 { op = "<" } }
+        if len(op) == 0 {
+            println("machin-jq: select needs one of >= <= != == > <")
+            exit(2)
+        }
+        key = trim(substr(inner, 0, oi))
+        rhs = trim(substr(inner, oi + len(op), len(inner)))
+        numeric := true
+        if len(rhs) > 0 && substr(rhs, 0, 1) == "\"" { numeric = false }
+        base := 0
+        sz := 0
+        if len(file) > 0 {
+            base, sz = mmap_file(file)
+        }
+        if base == 0 {
+            json2 := read_all()
+            if len(json2) == 0 {
+                if len(file) > 0 { println("machin-jq: cannot read " + file) }
+                exit(1)
+            }
+            sz = len(json2)
+            base = alloc(sz + 1)
+            poke_bytes(base, 0, bytes(json2))
+        }
+        rhsf := parse_float(rhs)
+        filterselect(base, sz, key, op, rhsf, rhs, numeric)
+        return
+    }
+
     // be lenient: a bare key like `foo` is treated as `.foo`
     h := substr(path, 0, 1)
     if h != "." {
@@ -133,4 +177,221 @@ func main() {
     if raw == false {
         println(value)
     }
+}
+
+// ---------- filter mode: '.[] | select(.key OP value)' ----------
+
+// scanpast returns the index just past the JSON value starting at i
+// (object/array with depth tracking; string with escapes; scalar to
+// delimiter). Whitespace before i is not skipped.
+func scanpast(base, i, hi) {
+    c := peek_u8(base, i)
+    if c == 34 { // string
+        i = i + 1
+        for i < hi {
+            d := peek_u8(base, i)
+            if d == 92 { i = i + 2; continue }
+            if d == 34 { return i + 1 }
+            i = i + 1
+        }
+        return hi
+    }
+    if c == 123 || c == 91 { // object or array
+        depth := 0
+        for i < hi {
+            d := peek_u8(base, i)
+            if d == 34 {
+                i = scanpast(base, i, hi)
+                continue
+            }
+            if d == 123 || d == 91 { depth = depth + 1 }
+            if d == 125 || d == 93 {
+                depth = depth - 1
+                if depth == 0 { return i + 1 }
+            }
+            i = i + 1
+        }
+        return hi
+    }
+    // scalar: number, true, false, null — ends at , } ] or whitespace
+    for i < hi {
+        d := peek_u8(base, i)
+        if d == 44 || d == 125 || d == 93 || d <= 32 { return i }
+        i = i + 1
+    }
+    return hi
+}
+
+func skipws(base, i, hi) {
+    for i < hi && peek_u8(base, i) <= 32 { i = i + 1 }
+    return i
+}
+
+// objfield scans a JSON object in [os,oe) for key at depth 1 and returns
+// (value-start, value-end, found).
+func objfield(base, os, oe, key, kb) (vs, ve, found) {
+    vs = 0
+    ve = 0
+    found = false
+    i := skipws(base, os + 1, oe) // past '{'
+    for i < oe {
+        c := peek_u8(base, i)
+        if c == 125 { break }
+        if c == 34 {
+            ks := i + 1
+            ke := scanpast(base, i, oe) - 1 // closing quote index+1... token end
+            // compare raw bytes ks..ke-1 with key (no escapes in benchmark keys)
+            klen := ke - ks
+            eq := false
+            if klen == len(key) {
+                eq = true
+                j := 0
+                for j < len(key) {
+                    if peek_u8(base, ks + j) != byte_at(kb, j) {
+                        eq = false
+                        break
+                    }
+                    j = j + 1
+                }
+            }
+            i = scanpast(base, i, oe)
+            i = skipws(base, i, oe)
+            if peek_u8(base, i) != 58 { break } // expect ':'
+            i = skipws(base, i + 1, oe)
+            vend := scanpast(base, i, oe)
+            if eq {
+                vs = i
+                ve = vend
+                found = true
+                return vs, ve, found
+            }
+            i = vend
+        } else {
+            // nested structure or stray — skip past the value
+            i = scanpast(base, i, oe)
+        }
+        i = skipws(base, i, oe)
+        if i < oe && peek_u8(base, i) == 44 {
+            i = skipws(base, i + 1, oe)
+            continue
+        }
+        if i < oe && peek_u8(base, i) == 125 { break }
+    }
+    return vs, ve, found
+}
+
+// scanobj walks the object starting at i (pointing at '{') in one pass and
+// returns (end, value-start, value-end, found): the index just past the
+// closing '}' plus the span of key's value at depth 1. Keys are recognized
+// as string tokens in key position (right after '{' or ',' at depth 1).
+func scanobj(base, i, hi, key, kb) (end, vs, ve, found) {
+    end = hi
+    vs = 0
+    ve = 0
+    found = false
+    depth := 0
+    expectkey := false
+    inobj := false
+    n := len(key)
+    for i < hi {
+        c := peek_u8(base, i)
+        if c == 34 {
+            ks := i + 1
+            sp := scanpast(base, i, hi)
+            if inobj && depth == 1 && expectkey {
+                eq := false
+                if sp - ks - 1 == n {
+                    eq = true
+                    j := 0
+                    for j < n {
+                        if peek_u8(base, ks + j) != byte_at(kb, j) {
+                            eq = false
+                            break
+                        }
+                        j = j + 1
+                    }
+                }
+                expectkey = false
+                i = skipws(base, sp, hi)
+                if peek_u8(base, i) == 58 {
+                    i = skipws(base, i + 1, hi)
+                    vend := scanpast(base, i, hi)
+                    if eq && found == false {
+                        vs = i
+                        ve = vend
+                        found = true
+                    }
+                    i = vend
+                    continue
+                }
+                i = sp
+                continue
+            }
+            i = sp
+            continue
+        }
+        if c == 123 {
+            depth = depth + 1
+            if depth == 1 { inobj = true; expectkey = true }
+            i = i + 1
+            continue
+        }
+        if c == 91 { depth = depth + 1; i = i + 1; continue }
+        if c == 125 || c == 93 {
+            depth = depth - 1
+            if depth == 0 { end = i + 1; return end, vs, ve, found }
+            i = i + 1
+            continue
+        }
+        if c == 44 && depth == 1 { expectkey = true }
+        i = i + 1
+    }
+    return end, vs, ve, found
+}
+
+// filterselect implements `.[] | select(.key OP rhs)` over a top-level
+// array in a mmap'd file, printing matching elements raw, one per line.
+func filterselect(base, sz, key, op, rhs, rhsstr, numeric) {
+    count := 0
+    kb := bytes(key)
+    i := skipws(base, 0, sz)
+    if peek_u8(base, i) != 91 { return 0 } // expect '['
+    i = skipws(base, i + 1, sz)
+    for i < sz {
+        c := peek_u8(base, i)
+        if c == 93 { break } // ']'
+        es := i
+        hit := false
+        ee := i
+        if c == 123 {
+            vs, ve, found := 0, 0, false
+            ee, vs, ve, found := scanobj(base, i, sz, key, kb)
+            if found {
+                raw := bytes_str(ptr_bytes(base + vs, ve - vs))
+                if numeric {
+                    v := parse_float(raw)
+                    if op == ">" { hit = v > rhs }
+                    if op == "<" { hit = v < rhs }
+                    if op == ">=" { hit = v >= rhs }
+                    if op == "<=" { hit = v <= rhs }
+                    if op == "==" { hit = v == rhs }
+                    if op == "!=" { hit = v != rhs }
+                } else {
+                    if op == "==" { hit = raw == rhsstr }
+                    if op == "!=" { hit = raw != rhsstr }
+                }
+            }
+        } else {
+            ee = scanpast(base, i, sz)
+        }
+        if hit {
+            println(bytes_str(ptr_bytes(base + es, ee - es)))
+            count = count + 1
+        }
+        i = skipws(base, ee, sz)
+        if i < sz && peek_u8(base, i) == 44 {
+            i = skipws(base, i + 1, sz)
+        }
+    }
+    return count
 }

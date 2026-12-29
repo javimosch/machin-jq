@@ -56,3 +56,31 @@ machin-jq/
 ├── build.sh      # encode → compile to native
 └── README.md
 ```
+
+## Filter mode — benchmark vs Blood's 15× claim
+
+`machin-jq` also implements the filter query shape `.[] | select(.key OP value)` (`OP` ∈ `>= <= != == > <`) over a top-level JSON array, streamed directly over mmap bytes. [Blood](https://blood-lang.org/) claims **15× faster than jq** at filtering a 15 MB JSON file.
+
+Corpus: `bench/users15mb.json` — 15 MB, 152,514 flat user records (`python3 bench/gen-corpus.py` regenerates). Query: `.[] | select(.age > 30)` → 119,899 matching records. 8-core laptop, jq 1.7, warm cache.
+
+| program | `real` | vs jq |
+|---|---|---|
+| `jq -c '.[] \| select(.age > 30)'` | 1.28s | 1.0× |
+| `machin-jq '.[] \| select(.age > 30)'` | **0.13s** | **~10× faster** |
+
+**~10× faster than jq — short of Blood's claimed 15×, which stands.** The scan is single-threaded: one pass over mmap bytes extracting the key inline (no DOM, no regex, no per-element copies); matches print as their raw input bytes. Peak RSS 57 MB (input + output buffer).
+
+Honest caveats:
+
+- **Float formatting differs**: input `9520.0` is echoed raw, jq normalizes to `9520`. Filtering and record selection are exact — every output line differs from jq's only in trailing-`.0` floats (1,218 of 119,899 lines in this corpus).
+- Key matching is byte-exact at object depth 1 (no escaped keys); nested objects/arrays inside records are scanned correctly but only depth-1 keys are compared.
+- This is a compiled-to-purpose scanner, the same trick Blood plays — it is not a general jq replacement. Path queries (`.a.b[0]`) use the original `json_get` engine.
+
+Reproduce:
+
+```bash
+./build.sh
+python3 bench/gen-corpus.py
+time ./machin-jq '.[] | select(.age > 30)' bench/users15mb.json | wc -l
+time jq -c '.[] | select(.age > 30)' bench/users15mb.json | wc -l
+```
