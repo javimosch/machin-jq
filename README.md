@@ -61,14 +61,14 @@ machin-jq/
 
 `machin-jq` also implements the filter query shape `.[] | select(.key OP value)` (`OP` ∈ `>= <= != == > <`) over a top-level JSON array, streamed directly over mmap bytes. [Blood](https://blood-lang.org/) claims **15× faster than jq** at filtering a 15 MB JSON file.
 
-Corpus: `bench/users15mb.json` — 15 MB, 152,514 flat user records (`python3 bench/gen-corpus.py` regenerates). Query: `.[] | select(.age > 30)` → 119,899 matching records. 8-core laptop, jq 1.7, warm cache.
+Corpus: `bench/users15mb.json` — 15 MB, 152,514 flat user records (`python3 bench/gen-corpus.py` regenerates). Query: `.[] | select(.age > 30)` → 119,899 matching records. pve2 CT 203 (i5-13400T, 8 cores, quiet), jq 1.7, warm cache.
 
 | program | `real` | vs jq |
 |---|---|---|
-| `jq -c '.[] \| select(.age > 30)'` | 1.28s | 1.0× |
-| `machin-jq '.[] \| select(.age > 30)'` | **0.13s** | **~10× faster** |
+| `jq -c '.[] \| select(.age > 30)'` | 492ms | 1.0× |
+| `machin-jq '.[] \| select(.age > 30)'` | **48ms** | **~10.25× faster** |
 
-**~10× faster than jq — short of Blood's claimed 15×, which stands.** The scan is single-threaded: one pass over mmap bytes extracting the key inline (no DOM, no regex, no per-element copies); matches print as their raw input bytes. Peak RSS 57 MB (input + output buffer).
+**~10.25× faster than jq — short of Blood's claimed 15×, which stands.** The scan is single-threaded: one pass over mmap bytes extracting the key inline (no DOM, no regex, no per-element copies); matches print as their raw input bytes. Peak RSS 57 MB (input + output buffer).
 
 Honest caveats:
 

@@ -43,8 +43,8 @@ a 15 MB JSON file. Clean-room machin entry: 15 MB array of 152,514 flat user
 records, query <code>.[] | select(.age &gt; 30)</code> → 119,899 matches, warm cache.
 <table>
 <tr><th>program</th><th>real</th><th>vs jq</th></tr>
-<tr><td><code>jq -c '.[] | select(.age &gt; 30)'</code></td><td>1.28s</td><td>1.0×</td></tr>
-<tr><td><code>machin-jq '.[] | select(.age &gt; 30)'</code></td><td><b>0.13s</b></td><td class="win">~10× faster</td></tr>
+<tr><td><code>jq -c '.[] | select(.age &gt; 30)'</code></td><td>492ms</td><td>1.0×</td></tr>
+<tr><td><code>machin-jq '.[] | select(.age &gt; 30)'</code></td><td><b>48ms</b></td><td class="win">~10.25× faster</td></tr>
 </table>
 <p>Fast — but <b>short of Blood's 15× claim, which stands</b>. Single pass over
 mmap bytes, key extracted inline: no DOM, no regex, no per-element copies.
